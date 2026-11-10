@@ -6,7 +6,7 @@ Builds cephci commands from JIRA issue data.
 
 import os
 import re
-from typing import Dict, Any, List, Optional
+from typing import Any, Dict, List, Optional
 from pathlib import Path
 
 from src.utils.logger import get_logger
@@ -27,12 +27,12 @@ class CephCICommandBuilder:
         self.cephci_branch = self.config.get('cephci.default_branch', 'master')
         self.log_base_dir = self.config.get('cephci.log_dir', '/ceph/ceph-qe-logs/manim/logs/kernel-logs')
         
-        # RHEL version to rhbuild mapping
+        # RHEL major -> rhbuild string, or {rhbuild, build} for Ceph --build pin
         self.rhbuild_mapping = self.config.get('cephci.rhbuild_mapping', {
-            '10': '9.1',
-            '9': '9.1',
-            '8': '7.1',
-            '7': '5.3'
+            '10': {'rhbuild': '9.2', 'build': 'z0'},
+            '9': {'rhbuild': '9.1', 'build': 'stable'},
+            '8': {'rhbuild': '7.1', 'build': 'stable'},
+            '7': {'rhbuild': '5.3', 'build': 'stable'},
         })
         
         # RHEL version → ocpvirt inventory (only mapped versions are runnable)
@@ -58,6 +58,8 @@ class CephCICommandBuilder:
             )
         else:
             self.ocpvirt_secure_boot = bool(secure_boot)
+        self.pvc_batch_size = self.config.get('ocpvirt.pvc_batch_size', 20)
+        self.vm_batch_size = self.config.get('ocpvirt.vm_batch_size', 6)
 
         # Kernel verification parameters
         self.instance_name_prefix = self.config.get(
@@ -252,9 +254,13 @@ class CephCICommandBuilder:
         # Unsigned CKI/test kernels need Secure Boot off on OCP Virt EFI VMs
         secure_boot_val = 'true' if self.ocpvirt_secure_boot else 'false'
         params['--custom-config ocpvirt_secure_boot'] = secure_boot_val
+        params['--custom-config pvc_batch_size'] = str(self.pvc_batch_size)
+        params['--custom-config vm_batch_size'] = str(self.vm_batch_size)
         self.logger.info(
             f"OCPVirt namespace={self.ocpvirt_namespace} profile={profile} "
-            f"secure_boot={secure_boot_val}"
+            f"secure_boot={secure_boot_val} "
+            f"pvc_batch_size={self.pvc_batch_size} "
+            f"vm_batch_size={self.vm_batch_size}"
         )
 
         # Custom config: pre or post depending on verification type
@@ -276,10 +282,13 @@ class CephCICommandBuilder:
         else:
             self.logger.warning(f"No Repo URL or Fixed in Build found for {jira_id}")
 
-        # Build parameter — RHEL 9.2 uses z0; everything else uses stable (or config default)
-        build = self._get_build(fix_versions)
+        # --build from rhbuild_mapping[*].build / build_by_rhbuild / build_mapping
+        build = self._get_build(fix_versions, rhbuild=rhbuild)
         params['--build'] = build
-        self.logger.info(f"Using build: {build} for fix versions: {fix_versions}")
+        self.logger.info(
+            f"Using build: {build} for fix versions: {fix_versions} "
+            f"(rhbuild={rhbuild})"
+        )
 
         # Flags without values
         params['--skip-sos-report'] = ''
@@ -290,73 +299,125 @@ class CephCICommandBuilder:
             params.update(additional_params)
 
         return params
-    
-    def _get_build(self, fix_versions: List[str]) -> str:
+
+    @staticmethod
+    def _normalize_rhbuild_entry(entry: Any) -> Dict[str, Optional[str]]:
+        """Normalize rhbuild_mapping value to {rhbuild, build}.
+
+        Accepts:
+          - "9.2" -> {rhbuild: "9.2", build: None}
+          - {rhbuild: "9.2", build: "z0"}
+          - {rhbuild: "9.2"}  (build optional)
         """
-        Determine --build based on fix versions.
+        if isinstance(entry, dict):
+            rhbuild = entry.get('rhbuild')
+            build = entry.get('build')
+            return {
+                'rhbuild': str(rhbuild) if rhbuild is not None else None,
+                'build': str(build) if build is not None else None,
+            }
+        if entry is None:
+            return {'rhbuild': None, 'build': None}
+        return {'rhbuild': str(entry), 'build': None}
 
-        Looks up kernel_verification.build_mapping by major.minor first
-        (e.g. 9.2 -> z0), then by major (e.g. 8 -> z9). Falls back to
-        kernel_verification.build (stable).
+    def _lookup_rhbuild_entry(
+        self, fix_versions: List[str]
+    ) -> Dict[str, Optional[str]]:
+        """Return normalized rhbuild_mapping entry for the first matching RHEL major."""
+        for version in fix_versions or []:
+            clean_version = version.replace('rhel-', '').replace('RHEL-', '')
+            major_version = (
+                clean_version.split('.')[0] if '.' in clean_version else clean_version
+            )
+            if major_version in self.rhbuild_mapping:
+                entry = self._normalize_rhbuild_entry(
+                    self.rhbuild_mapping[major_version]
+                )
+                self.logger.debug(
+                    f"Mapped version {version} (major: {major_version}) to "
+                    f"rhbuild={entry['rhbuild']} build={entry['build']}"
+                )
+                return entry
+        return {'rhbuild': None, 'build': None}
 
-        Args:
-            fix_versions: List of fix version strings (e.g., ['rhel-9.2.0.z', '8.10.0'])
-
-        Returns:
-            build value (e.g., 'z0', 'z9', or 'stable')
+    def _get_build(
+        self, fix_versions: List[str], rhbuild: Optional[str] = None
+    ) -> str:
         """
-        default_build = self.kernel_verification.get('build', 'stable')
+        Determine cephci --build (QE manifest section).
+
+        Priority:
+          1. kernel_verification.build_mapping[RHEL major.minor|major]
+             (most specific RHEL override, e.g. "9.2": "z0")
+          2. rhbuild_mapping[RHEL-major].build  (Ceph compose for that major)
+          3. kernel_verification.build_by_rhbuild[rhbuild]
+          4. kernel_verification.build (default: stable)
+        """
+        default_build = str(self.kernel_verification.get('build', 'stable'))
+        entry = self._lookup_rhbuild_entry(fix_versions)
+
+        # 1) RHEL-specific override (major.minor then major)
         build_mapping = self.kernel_verification.get('build_mapping', {}) or {}
-
         for version in fix_versions or []:
             clean_version = version.replace('rhel-', '').replace('RHEL-', '')
             version_parts = clean_version.split('.')
-            major_version = version_parts[0]
             lookup_keys = []
             if len(version_parts) >= 2:
                 lookup_keys.append(f"{version_parts[0]}.{version_parts[1]}")
-            lookup_keys.append(major_version)
+            lookup_keys.append(version_parts[0])
 
             for key in lookup_keys:
                 if key in build_mapping:
                     build = build_mapping[key]
                     self.logger.debug(
-                        f"Mapped version {version} (key: {key}) to build {build}"
+                        f"Using --build {build} from build_mapping[{key}] "
+                        f"(fix version {version})"
                     )
                     return str(build)
 
-        return str(default_build)
+        # 2) Ceph-aware pin under rhbuild_mapping
+        if entry.get('build'):
+            self.logger.debug(
+                f"Using --build {entry['build']} from rhbuild_mapping "
+                f"(rhbuild={entry.get('rhbuild')})"
+            )
+            return str(entry['build'])
+
+        # 3) Explicit map by Ceph rhbuild
+        resolved_rhbuild = rhbuild or entry.get('rhbuild')
+        build_by_rhbuild = (
+            self.kernel_verification.get('build_by_rhbuild', {}) or {}
+        )
+        if resolved_rhbuild and str(resolved_rhbuild) in build_by_rhbuild:
+            build = build_by_rhbuild[str(resolved_rhbuild)]
+            self.logger.debug(
+                f"Using --build {build} from build_by_rhbuild[{resolved_rhbuild}]"
+            )
+            return str(build)
+
+        return default_build
 
     def _get_rhbuild(self, fix_versions: List[str]) -> Optional[str]:
         """
         Determine rhbuild based on fix versions.
-        
+
         Args:
             fix_versions: List of fix version strings (e.g., ['9.6.0', '10.0.0'])
-            
+
         Returns:
             rhbuild value (e.g., '9.1' or '5.3') or None
         """
         if not fix_versions:
             self.logger.warning("No fix versions provided, cannot determine rhbuild")
             return None
-        
-        # Extract major version from first fix version
-        for version in fix_versions:
-            # Remove 'rhel-' prefix if present (e.g., 'rhel-10.1.z' -> '10.1.z')
-            clean_version = version.replace('rhel-', '').replace('RHEL-', '')
-            
-            # Extract major version number (e.g., '9' from '9.6.0' or '10' from '10.1.z')
-            major_version = clean_version.split('.')[0] if '.' in clean_version else clean_version
-            
-            # Look up rhbuild in mapping
-            if major_version in self.rhbuild_mapping:
-                rhbuild = self.rhbuild_mapping[major_version]
-                self.logger.debug(f"Mapped version {version} (major: {major_version}) to rhbuild {rhbuild}")
-                return str(rhbuild)
-        
-        # Default to 9.1 if no mapping found
-        self.logger.warning(f"No rhbuild mapping found for versions {fix_versions}, defaulting to 9.1")
+
+        entry = self._lookup_rhbuild_entry(fix_versions)
+        if entry.get('rhbuild'):
+            return entry['rhbuild']
+
+        self.logger.warning(
+            f"No rhbuild mapping found for versions {fix_versions}, defaulting to 9.1"
+        )
         return '9.1'
     
     def _get_inventory(self, fix_versions: List[str]) -> Optional[str]:

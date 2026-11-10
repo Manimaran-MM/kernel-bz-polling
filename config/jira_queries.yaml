@@ -4,18 +4,29 @@ queries:
   # Main query used by the pipeline (src/main.py)
   kernel_cephfs_integration:
     name: "Kernel CephFS Integration Testing"
-    description: "Query for RHEL kernel CephFS components in Integration or In Progress status"
-    # Original query (restore after testing):
-    # (project = RHEL
-    # and component = "kernel / File Systems / CephFS"
-    # and status = Integration)
-    # or (project = RHEL
-    # and component = "kernel / File Systems / CephFS"
-    # and status = "In Progress"
-    # and "Preliminary Testing" != Pass)
-    # ORDER BY "cf[10470]" ASC, summary ASC, assignee ASC
+    description: "Temporary: RHEL-81417 only. Restore full query after."
+    # Temporary: single-issue run for RHEL-81417
+    # jql: |
+    #   key = RHEL-81417
+    # Original query:
     jql: |
-      key = RHEL-292766
+      (project = RHEL
+      and component = "kernel / File Systems / CephFS"
+      and status = Integration)
+      or (project = RHEL
+      and component = "kernel / File Systems / CephFS"
+      and status = "In Progress"
+      and "Preliminary Testing" != Pass)
+      ORDER BY updated ASC
+    # jql: |
+    #   project = RHEL
+    #   and component = "kernel / File Systems / CephFS"
+    #   and fixVersion = "rhel-8.10.z"
+    #   and (
+    #     status = Integration
+    #     or (status = "In Progress" and "Preliminary Testing" != Pass)
+    #   )
+    #   ORDER BY "cf[10470]" ASC, summary ASC, assignee ASC
     fields:
       - key
       - summary
@@ -27,4 +38,4 @@ queries:
       - customfield_10470  # QA Contact (sorting)
       - labels
       - components
-    max_results: 100
+    max_results: 8

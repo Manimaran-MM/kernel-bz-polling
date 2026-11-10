@@ -23,11 +23,22 @@ cephci:
   log_dir: "./data/logs/kernel-logs"
   instance_name_prefix: "mani-kernel-jira-"
   timeout: 21600  # 6 hours in seconds
+  # RHEL major -> Ceph rhbuild and optional --build (QE manifest section).
+  # String form still works: "10": "9.2"  (then --build falls back to
+  # kernel_verification.build / build_by_rhbuild).
   rhbuild_mapping:
-    "10": "9.2"   # RHEL 10.x -> rhbuild 9.2
-    "9": "9.1"    # RHEL 9.x -> rhbuild 9.1
-    "8": "7.1"    # RHEL 8.x -> rhbuild 7.1
-    "7": "5.3"    # RHEL 7.x -> rhbuild 5.3
+    "10":
+      rhbuild: "9.2"
+      build: "z0"       # RHCS 9.2: use reachable z0 compose on OCP
+    "9":
+      rhbuild: "9.1"
+      build: "stable"
+    "8":
+      rhbuild: "7.1"
+      build: "stable"
+    "7":
+      rhbuild: "5.3"
+      build: "stable"
   # Only versions with matching conf/inventory/ocpvirt-rhel-*.yaml in cephci
   inventory_mapping:
     "9.4": "conf/inventory/ocpvirt-rhel-9.4.yaml"
@@ -53,10 +64,16 @@ cephci:
     suite_pre_rhel8: "suites/tentacle/cephfs/kernel-validation/kernel_pre_verification_rhel8_client.yaml"
     suite_post_rhel8: "suites/tentacle/cephfs/kernel-validation/kernel_post_verification_rhel8_client.yaml"
     osp_cred: "ocpvirt/osp-cred-ocpvirt.yaml"
-    build: "stable"          # default --build
-    build_mapping:           # RHEL major or major.minor overrides for --build
-      "9.2": "z0"            # RHEL 9.2 -> z0
-      "8": "z9"              # all RHEL 8.x -> z9 (rhbuild 7.1 via rhbuild_mapping)
+    build: "stable"          # default --build when nothing else matches
+    # Optional: map by Ceph rhbuild when rhbuild_mapping omits build.
+    # Prefer rhbuild_mapping[*].build for Ceph compose pins.
+    build_by_rhbuild: {}
+    # RHEL-specific --build overrides (major.minor then major). Wins over
+    # rhbuild_mapping[*].build. Keys are JIRA RHEL fix versions, NOT Ceph rhbuild.
+    # Example: only RHEL 9.2 guests use z0; other 9.x keep rhbuild_mapping build.
+    build_mapping:
+      # "9.2": "z0"
+      "8": "z9"
 
 ocpvirt:
   # namespace: "rdu3_ceph_sys_test"   # conf/ocpvirt/<name>.yaml → ceph-sys-test--runtime-int
@@ -65,6 +82,11 @@ ocpvirt:
   profile_post: "o1.xlarge"        # sizing for post verification (replaces ci.standard.large)
   # Passed as --custom-config ocpvirt_secure_boot=… (false for unsigned CKI/test kernels)
   secure_boot: false
+  # Passed as --custom-config pvc_batch_size=… / vm_batch_size=…
+  pvc_batch_size: 20
+  vm_batch_size: 6
+  # pvc_batch_size: 3
+  # vm_batch_size: 1
   token: "${OCPVIRT_TOKEN}"
   certificate_authority_data: "${OCPVIRT_CERTIFICATE_AUTHORITY_DATA}"
   # ssl_ca_cert: "${OCPVIRT_SSL_CA_CERT}"
